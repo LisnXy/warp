@@ -170,14 +170,25 @@ pub use super::diff_viewer::DisplayMode;
 
 type TerminalTargetFn = dyn Fn(WindowId, &AppContext) -> Option<ViewHandle<TerminalView>>;
 
-struct SelectionAsContextTooltip {
+#[derive(Default)]
+struct SelectionActionTooltip {
+    add_as_context: Option<SelectionAsContextAction>,
+    review: Option<SelectionReviewAction>,
+}
+
+struct SelectionAsContextAction {
     mouse_state: MouseStateHandle,
     terminal_target_fn: Box<TerminalTargetFn>,
+}
+
+struct SelectionReviewAction {
+    mouse_state: MouseStateHandle,
 }
 
 #[derive(Debug, Clone)]
 pub enum LocalCodeEditorAction {
     InsertSelectedTextToInput,
+    ReviewSelection,
     SaveFile,
     DiscardUnsavedChanges,
     NavigateToTarget(FileLocation),
@@ -264,7 +275,7 @@ pub struct LocalCodeEditorView {
     enable_diff_nav_by_default: bool,
     is_new_file: bool,
     diff_type: Option<DiffType>,
-    selection_as_context_tooltip: Option<SelectionAsContextTooltip>,
+    selection_action_tooltip: Option<SelectionActionTooltip>,
     /// A marker for when the backing file has first been loaded. This is used to prevent applying
     /// a diff before it can be properly calculated.
     file_loaded: Condition,
@@ -476,7 +487,7 @@ impl LocalCodeEditorView {
             metadata: None,
             enable_diff_nav_by_default,
             file_loaded: Condition::new(),
-            selection_as_context_tooltip: None,
+            selection_action_tooltip: None,
             was_edited: false,
             base_content_version: None,
             has_remote_conflict: false,
@@ -1267,15 +1278,27 @@ impl LocalCodeEditorView {
             .unwrap_or(false)
     }
 
-    /// Enables the selection-as-context tooltip. For now, we only want this to be rendered within editors in code panes.
+    /// Enables the selection-as-context action. For now, we only want this to be rendered within editors in code panes.
     pub(crate) fn with_selection_as_context(
         mut self,
         terminal_target_fn: Box<TerminalTargetFn>,
     ) -> Self {
-        self.selection_as_context_tooltip = Some(SelectionAsContextTooltip {
+        let mut tooltip = self.selection_action_tooltip.take().unwrap_or_default();
+        tooltip.add_as_context = Some(SelectionAsContextAction {
             mouse_state: Default::default(),
             terminal_target_fn,
         });
+        self.selection_action_tooltip = Some(tooltip);
+        self
+    }
+
+    /// Enables the selection review action for code review editors.
+    pub(crate) fn with_selection_review_action(mut self) -> Self {
+        let mut tooltip = self.selection_action_tooltip.take().unwrap_or_default();
+        tooltip.review = Some(SelectionReviewAction {
+            mouse_state: Default::default(),
+        });
+        self.selection_action_tooltip = Some(tooltip);
         self
     }
 
@@ -1766,9 +1789,10 @@ impl LocalCodeEditorView {
     /// If a single terminal view exists in the active window, returns the active file path's relative to to the terminal's session.
     fn file_path_relative_to_terminal_view(&self, app: &AppContext) -> Option<String> {
         if let Some(terminal_target_fn) = self
-            .selection_as_context_tooltip
+            .selection_action_tooltip
             .as_ref()
-            .map(|tooltip| &tooltip.terminal_target_fn)
+            .and_then(|tooltip| tooltip.add_as_context.as_ref())
+            .map(|action| &action.terminal_target_fn)
         {
             app.windows().active_window().and_then(|window_id| {
                 terminal_target_fn(window_id, app).and_then(|terminal_view| {
@@ -1790,88 +1814,146 @@ impl LocalCodeEditorView {
         }
     }
 
-    fn render_selection_tooltip(&self, app: &AppContext) -> Option<Box<dyn Element>> {
-        // If there's a single selection and an active terminal view, we want to give the user an option to add the selection as context.
-        self.selection_as_context_tooltip
-            .as_ref()
-            .and_then(|selection_as_context_tooltip| {
-                if self.editor.as_ref(app).selected_lines(app).is_some()
-                    && self.file_path_relative_to_terminal_view(app).is_some()
-                {
-                    let appearance = Appearance::as_ref(app);
-                    let theme = appearance.theme();
-                    let modifier_keys = if cfg!(target_os = "macos") {
-                        "⌘L"
-                    } else {
-                        "Ctrl-L"
-                    };
+    fn render_selection_action(
+        &self,
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        action: LocalCodeEditorAction,
+        mouse_state: MouseStateHandle,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let appearance = Appearance::as_ref(app);
+        let theme = appearance.theme();
 
-                    let mut row = Flex::row()
-                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_main_axis_alignment(MainAxisAlignment::Center)
-                        .with_main_axis_size(MainAxisSize::Min);
-                    row.add_child(
-                        Shrinkable::new(
-                            1.,
-                            Text::new_inline(
-                                "Add as context",
-                                appearance.ui_font_family(),
-                                appearance.ui_font_size(),
-                            )
-                            .with_color(theme.active_ui_text_color().into())
-                            .finish(),
-                        )
-                        .finish(),
-                    );
-                    row.add_child(
-                        Container::new(
-                            Text::new_inline(
-                                modifier_keys,
-                                appearance.ui_font_family(),
-                                appearance.ui_font_size() * 0.75,
-                            )
-                            .with_color(theme.disabled_ui_text_color().into())
-                            .finish(),
-                        )
-                        .with_margin_left(8.)
-                        .finish(),
-                    );
+        let mut row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_main_axis_alignment(MainAxisAlignment::Center)
+            .with_main_axis_size(MainAxisSize::Min);
+        row.add_child(
+            Text::new_inline(
+                label,
+                appearance.ui_font_family(),
+                appearance.ui_font_size(),
+            )
+            .with_color(theme.active_ui_text_color().into())
+            .finish(),
+        );
 
-                    Some(
-                        Hoverable::new(selection_as_context_tooltip.mouse_state.clone(), |state| {
-                            let background_color = if state.is_hovered() {
-                                theme.surface_2()
-                            } else {
-                                theme.surface_1()
-                            };
-                            let internal_container = Container::new(row.finish())
-                                .with_padding_left(12.)
-                                .with_padding_right(12.)
-                                .with_padding_top(4.)
-                                .with_padding_bottom(4.)
-                                .finish();
-                            Container::new(internal_container)
-                                .with_background(background_color)
-                                .with_padding_top(4.)
-                                .with_padding_bottom(4.)
-                                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-                                .with_border(Border::all(1.5).with_border_fill(theme.surface_2()))
-                                .with_drop_shadow(DropShadow::new_with_standard_offset_and_spread(
-                                    DROP_SHADOW_COLOR,
-                                ))
-                                .finish()
-                        })
-                        .on_click(move |ctx, _app, _pos| {
-                            ctx.dispatch_typed_action(
-                                LocalCodeEditorAction::InsertSelectedTextToInput,
-                            );
-                        })
-                        .finish(),
+        if let Some(shortcut) = shortcut {
+            row.add_child(
+                Container::new(
+                    Text::new_inline(
+                        shortcut,
+                        appearance.ui_font_family(),
+                        appearance.ui_font_size() * 0.75,
                     )
+                    .with_color(theme.disabled_ui_text_color().into())
+                    .finish(),
+                )
+                .with_margin_left(8.)
+                .finish(),
+            );
+        }
+
+        Hoverable::new(mouse_state, |state| {
+            let background_color = if state.is_hovered() {
+                theme.surface_2()
+            } else {
+                theme.surface_1()
+            };
+            Container::new(row.finish())
+                .with_background(background_color)
+                .with_padding_left(12.)
+                .with_padding_right(12.)
+                .with_padding_top(4.)
+                .with_padding_bottom(4.)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                .finish()
+        })
+        .on_click(move |ctx, _app, _pos| {
+            ctx.dispatch_typed_action(action.clone());
+        })
+        .finish()
+    }
+
+    fn render_selection_tooltip(&self, app: &AppContext) -> Option<Box<dyn Element>> {
+        let tooltip = self.selection_action_tooltip.as_ref()?;
+        self.editor.as_ref(app).selected_lines(app)?;
+
+        let can_add_as_context = tooltip.add_as_context.is_some()
+            && AISettings::as_ref(app).is_any_ai_enabled(app)
+            && FeatureFlag::SelectionAsContext.is_enabled()
+            && self.file_path_relative_to_terminal_view(app).is_some();
+        let can_review = tooltip.review.is_some() && FeatureFlag::InlineCodeReview.is_enabled();
+
+        if !can_add_as_context && !can_review {
+            return None;
+        }
+
+        let appearance = Appearance::as_ref(app);
+        let theme = appearance.theme();
+        let mut row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_main_axis_alignment(MainAxisAlignment::Center)
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_spacing(4.);
+
+        if can_review {
+            if let Some(review) = &tooltip.review {
+                row.add_child(self.render_selection_action(
+                    "Review",
+                    None,
+                    LocalCodeEditorAction::ReviewSelection,
+                    review.mouse_state.clone(),
+                    app,
+                ));
+            }
+        }
+
+        if can_add_as_context {
+            if let Some(add_as_context) = &tooltip.add_as_context {
+                let modifier_keys = if cfg!(target_os = "macos") {
+                    "⌘L"
                 } else {
-                    None
-                }
-            })
+                    "Ctrl-L"
+                };
+                row.add_child(self.render_selection_action(
+                    "Add as context",
+                    Some(modifier_keys),
+                    LocalCodeEditorAction::InsertSelectedTextToInput,
+                    add_as_context.mouse_state.clone(),
+                    app,
+                ));
+            }
+        }
+
+        Some(
+            Container::new(row.finish())
+                .with_background(theme.surface_1())
+                .with_padding_top(4.)
+                .with_padding_bottom(4.)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                .with_border(Border::all(1.5).with_border_fill(theme.surface_2()))
+                .with_drop_shadow(DropShadow::new_with_standard_offset_and_spread(
+                    DROP_SHADOW_COLOR,
+                ))
+                .finish(),
+        )
+    }
+
+    fn review_selection(&mut self, ctx: &mut ViewContext<Self>) {
+        let can_review = self
+            .selection_action_tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.review.is_some())
+            && FeatureFlag::InlineCodeReview.is_enabled();
+        if !can_review {
+            return;
+        }
+
+        self.editor.update(ctx, |editor, ctx| {
+            editor.open_comment_for_current_selection(ctx);
+        });
     }
 
     fn insert_selected_text_to_input(&mut self, ctx: &mut ViewContext<Self>) {
@@ -2165,17 +2247,15 @@ impl View for LocalCodeEditorView {
             .with_child(base_with_handler);
 
         let editor = self.editor().as_ref(app);
-        if self.selection_as_context_tooltip.is_some() {
-            // When a single terminal exists in the window and the user has made a selection (but isn't currently selecting),
-            // we render a tooltip that allows them to add the selected text to the terminal context.
-            let is_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);
-            if is_ai_enabled
-                && FeatureFlag::SelectionAsContext.is_enabled()
-                && !editor.is_selecting()
-            {
+        if self.selection_action_tooltip.is_some() {
+            // When the user has made a selection, render the configured selection actions.
+            if !editor.is_selecting() && !editor.has_open_comment_editor(app) {
                 let tooltip = self.render_selection_tooltip(app);
                 if let Some(tooltip) = tooltip {
-                    stack.add_positioned_child(tooltip, editor.selection_position_anchor(app))
+                    stack.add_positioned_overlay_child(
+                        tooltip,
+                        editor.selection_position_anchor(app),
+                    )
                 }
             }
         }
@@ -2251,6 +2331,9 @@ impl TypedActionView for LocalCodeEditorView {
         match action {
             LocalCodeEditorAction::InsertSelectedTextToInput => {
                 self.insert_selected_text_to_input(ctx);
+            }
+            LocalCodeEditorAction::ReviewSelection => {
+                self.review_selection(ctx);
             }
             LocalCodeEditorAction::SaveFile => {
                 if let Err(ImmediateSaveError::FailedToSave(err)) = self.save_local(ctx) {

@@ -272,6 +272,7 @@ pub struct CodeEditorView {
     // Track the most recent Vim search direction to determine how to cycle (n/N) thereafter.
     last_search_direction: Direction,
     active_comment_editor: ViewHandle<CommentEditor>,
+    comment_opened_from_selection: bool,
     /// TODO: maybe turn into a map for fast UUID or range lookup
     comment_locations: Vec<SavedComment>,
     /// Save position of the comment button rendered within this code editor view.
@@ -417,6 +418,7 @@ impl CodeEditorView {
             vim_model,
             last_search_direction: Direction::Forward,
             active_comment_editor: comment_editor,
+            comment_opened_from_selection: false,
             comment_save_position_id: format!("code_editor_comment_{}", ctx.view_id()),
             show_comment_editor_provider: render_options.show_comment_editor_provider,
             find_references_save_position_id: format!(
@@ -1135,6 +1137,10 @@ impl CodeEditorView {
                         comments.pending_comment = PendingComment::Closed;
                     });
                 });
+                if self.comment_opened_from_selection {
+                    self.comment_opened_from_selection = false;
+                    self.clear_selection(ctx);
+                }
                 ctx.notify();
             }
             CommentEditorEvent::DeleteComment { id } => {
@@ -1404,6 +1410,50 @@ impl CodeEditorView {
 
     pub fn is_selecting(&self) -> bool {
         self.is_selecting
+    }
+
+    pub fn has_open_comment_editor(&self, ctx: &AppContext) -> bool {
+        matches!(
+            self.model
+                .as_ref(ctx)
+                .comments()
+                .as_ref(ctx)
+                .pending_comment,
+            PendingComment::Open { .. }
+        )
+    }
+
+    pub fn open_comment_for_current_selection(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        let Some((start_line, _end_line)) = self.selected_lines(ctx) else {
+            return false;
+        };
+
+        let line_number = LineCount::from(start_line as usize);
+        let diff_status = self.model.as_ref(ctx).diff_status(ctx);
+        let line_range = diff_status
+            .added_diff_range(line_number)
+            .unwrap_or(line_number..line_number + 1);
+        let line = EditorLineLocation::Current {
+            line_number,
+            line_range,
+        };
+
+        self.comment_opened_from_selection = true;
+        self.model.update(ctx, |model, ctx| {
+            model.open_comment_line(&line, ctx);
+        });
+        ctx.emit(CodeEditorEvent::CommentEditorOpened);
+        ctx.focus(&self.active_comment_editor);
+        ctx.notify();
+        true
+    }
+
+    fn close_comment_editor(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.comment_opened_from_selection && self.has_open_comment_editor(ctx) {
+            self.active_comment_editor.update(ctx, |editor, ctx| {
+                editor.close(ctx);
+            });
+        }
     }
 
     /// Extend the selection to the given offset.  This is used for shift-clicking to extend the
@@ -2320,8 +2370,19 @@ impl View for CodeEditorView {
                 };
 
                 if should_render_comment_editor {
+                    let comment_editor = ChildView::new(&self.active_comment_editor).finish();
+                    let comment_editor = if self.comment_opened_from_selection {
+                        Dismiss::new(comment_editor)
+                            .on_dismiss(|ctx, _app| {
+                                ctx.dispatch_typed_action(CodeEditorViewAction::CloseCommentEditor);
+                            })
+                            .finish()
+                    } else {
+                        comment_editor
+                    };
+
                     stack.add_positioned_child(
-                        ChildView::new(&self.active_comment_editor).finish(),
+                        comment_editor,
                         OffsetPositioning::offset_from_parent(
                             vec2f(0., vertical_offset.as_f32()),
                             ParentOffsetBounds::ParentByPosition,

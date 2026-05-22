@@ -654,6 +654,7 @@ pub enum CodeEditorViewAction {
     NewCommentOnLine {
         line: EditorLineLocation,
     },
+    CloseCommentEditor,
     RequestOpenSavedComment {
         uuid: CommentId,
     },
@@ -800,6 +801,7 @@ impl CodeEditorViewAction {
             | Self::AddDiffHunkContext { .. }
             | Self::RevertDiffHunk { .. }
             | Self::NewCommentOnLine { .. }
+            | Self::CloseCommentEditor
             | Self::RequestOpenSavedComment { .. }
             | Self::MouseHovered { .. }
             | Self::MaybeClickOnHoveredLink(_)
@@ -1094,6 +1096,9 @@ impl TypedActionView for CodeEditorView {
                     ctx.focus(&self.active_comment_editor);
                     ctx.notify();
                 }
+            }
+            CloseCommentEditor => {
+                self.close_comment_editor(ctx);
             }
             RequestOpenSavedComment { uuid } => {
                 if FeatureFlag::InlineCodeReview.is_enabled() {

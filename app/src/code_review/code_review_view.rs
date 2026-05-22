@@ -3010,7 +3010,8 @@ impl CodeReviewView {
                     self_handle.upgrade(app).and_then(|code_review_view| {
                         code_review_view.as_ref(app).terminal_view(app)
                     })
-                }));
+                }))
+                .with_selection_review_action();
 
                 editor
             });
@@ -3097,6 +3098,7 @@ impl CodeReviewView {
             let local_code_view = ctx.add_typed_action_view(|ctx| {
                 let mut local_code_view =
                     LocalCodeEditorView::new(code_editor_view, None, false, None, ctx);
+                local_code_view = local_code_view.with_selection_review_action();
                 if FeatureFlag::HoaCodeReview.is_enabled() {
                     local_code_view =
                         local_code_view.with_selection_as_context(Box::new(move |_, app| {

@@ -302,6 +302,11 @@ impl CommentEditor {
         self.update_save_button_state(ctx);
     }
 
+    pub(crate) fn close(&mut self, ctx: &mut ViewContext<Self>) {
+        self.reset(ctx);
+        ctx.emit(CommentEditorEvent::CloseEditor);
+    }
+
     pub fn save_comment(&mut self, ctx: &mut ViewContext<Self>) {
         let comment_text = self.editor.as_ref(ctx).model().as_ref(ctx).markdown(ctx);
 
@@ -455,8 +460,7 @@ impl TypedActionView for CommentEditor {
         match action {
             CommentEditorAction::SaveComment => self.save_comment(ctx),
             CommentEditorAction::CloseEditor => {
-                self.reset(ctx);
-                ctx.emit(CommentEditorEvent::CloseEditor);
+                self.close(ctx);
             }
             CommentEditorAction::RemoveComment => {
                 if let Some(comment_id) = self.comment_id {
