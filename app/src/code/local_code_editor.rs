@@ -361,7 +361,7 @@ impl LocalCodeEditorView {
             CodeEditorEvent::DiffUpdated => {
                 ctx.emit(LocalCodeEditorEvent::DiffStatusUpdated);
             }
-            CodeEditorEvent::SelectionEnd => {
+            CodeEditorEvent::SelectionStart | CodeEditorEvent::SelectionEnd => {
                 ctx.notify();
             }
             CodeEditorEvent::MouseHovered {
