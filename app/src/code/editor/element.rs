@@ -12,6 +12,7 @@ use warp_core::features::FeatureFlag;
 use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::Fill;
+use warp_core::ui::Icon;
 use warp_editor::editor::EditorView;
 use warp_editor::render::element::lens_element::RichTextElementLens;
 use warp_editor::render::element::{RenderableBlock, RichTextElement, VerticalExpansionBehavior};
@@ -20,9 +21,10 @@ use warp_editor::render::model::{
 };
 use warpui::elements::new_scrollable::{NewScrollableElement, ScrollableAxis};
 use warpui::elements::{
-    Align, Axis, Border, ChildAnchor, ConstrainedBox, Container, CornerRadius, Empty, F32Ext, Flex,
-    Hoverable, MainAxisSize, MouseStateHandle, OffsetPositioning, ParentAnchor, ParentElement,
-    ParentOffsetBounds, Point, Radius, ScrollData, Stack, Text, ZIndex,
+    Align, Axis, Border, ChildAnchor, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
+    Empty, F32Ext, Flex, Hoverable, MainAxisSize, MouseStateHandle, OffsetPositioning,
+    ParentAnchor, ParentElement, ParentOffsetBounds, Point, Radius, ScrollData, Stack, Text,
+    ZIndex,
 };
 use warpui::event::DispatchedEvent;
 use warpui::fonts::FamilyId;
@@ -37,12 +39,14 @@ use super::diff::{DiffHunkDisplay, DiffStatus};
 use super::model::DiffNavigationState;
 use crate::code::editor::element::gutter_button::GutterButton;
 use crate::code::editor::line::EditorLineLocation;
-use crate::code::editor::view::{CodeEditorViewAction, SavedComment};
+use crate::code::editor::view::{CodeEditorViewAction, CommentMarkerTarget, SavedComment};
 use crate::view_components::action_button::{ActionButtonTheme, SecondaryTheme};
 
 pub const GUTTER_WIDTH: f32 = 94.;
 const VERTICAL_DIFF_HUNK_INDICATOR_WIDTH: f32 = 3.;
 const VERTICAL_DIFF_HUNK_INDICATOR_HOVERED_WIDTH: f32 = 8.;
+const HUNK_COMMENT_TOOLBAR_RIGHT_PADDING: f32 = 12.;
+const HUNK_COMMENT_TOOLBAR_TOP_PADDING: f32 = 6.;
 
 fn highlight_element(appearance: &Appearance) -> Box<dyn Element> {
     let border_color = appearance.theme().accent();
@@ -353,6 +357,31 @@ pub struct LineNumberConfig {
 struct CommentBox {
     line_highlight_element: Box<dyn Element>,
     line: EditorLineLocation,
+    line_range: Option<Range<LineCount>>,
+    marker_target: Option<CommentMarkerTarget>,
+}
+
+struct HunkCommentToolbar {
+    element: Box<dyn Element>,
+    offset: Vector2F,
+}
+
+struct ChangeBlockTarget {
+    line_range: Range<LineCount>,
+    bounds: (f32, f32),
+}
+
+impl CommentBox {
+    fn current_line_range(&self) -> Option<Range<LineCount>> {
+        if let Some(range) = &self.line_range {
+            return Some(range.clone());
+        }
+
+        match &self.line {
+            EditorLineLocation::Current { line_number, .. } => Some(*line_number..*line_number + 1),
+            EditorLineLocation::Removed { .. } | EditorLineLocation::Collapsed { .. } => None,
+        }
+    }
 }
 
 pub struct EditorWrapper<V: EditorView> {
@@ -387,6 +416,7 @@ pub struct EditorWrapper<V: EditorView> {
     comment_button: Option<CommentButton>,
     // Todo: kc combine all comment related fields into a struct.
     comment_box: Option<CommentBox>,
+    hunk_comment_toolbar: Option<HunkCommentToolbar>,
     /// Lines with saved comments attached. These lines always have an
     /// indicator in the gutter element.
     saved_comments: Vec<SavedComment>,
@@ -514,6 +544,7 @@ impl<V: EditorView> EditorWrapper<V> {
             expand_diff_indicator_width_on_hover,
             gutter_element_hover_target,
             comment_box: None,
+            hunk_comment_toolbar: None,
             saved_comments,
             comment_save_position_id,
             find_references_save_position_id,
@@ -521,12 +552,20 @@ impl<V: EditorView> EditorWrapper<V> {
         }
     }
 
-    /// Set the comment box to be displayed at a specific line
-    pub fn set_comment_box(&mut self, line: EditorLineLocation, app: &AppContext) {
+    /// Set the comment box to be displayed at a specific line.
+    pub fn set_comment_box(
+        &mut self,
+        line: EditorLineLocation,
+        line_range: Option<Range<LineCount>>,
+        marker_target: Option<CommentMarkerTarget>,
+        app: &AppContext,
+    ) {
         let appearance = Appearance::as_ref(app);
         self.comment_box = Some(CommentBox {
             line_highlight_element: highlight_element(appearance),
             line,
+            line_range,
+            marker_target,
         });
     }
 
@@ -1098,6 +1137,189 @@ impl<V: EditorView> EditorWrapper<V> {
         )
     }
 
+    fn render_hunk_comment_toolbar(
+        &self,
+        line: &EditorLineLocation,
+        line_range: Range<LineCount>,
+        appearance: &Appearance,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let action = CodeEditorViewAction::NewCommentOnChangeBlock {
+            line: line.clone(),
+            line_range,
+        };
+
+        Hoverable::new(self.state_handle.comment_mouse_state.clone(), |state| {
+            let background = if state.is_hovered() {
+                theme.surface_2()
+            } else {
+                theme.surface_1()
+            };
+
+            let row = Flex::row()
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_spacing(6.)
+                .with_child(
+                    ConstrainedBox::new(
+                        Icon::MessagePlusSquare
+                            .to_warpui_icon(theme.active_ui_text_color())
+                            .finish(),
+                    )
+                    .with_width(14.)
+                    .with_height(14.)
+                    .finish(),
+                )
+                .with_child(
+                    Text::new_inline(
+                        "Comment",
+                        appearance.ui_font_family(),
+                        appearance.ui_font_size(),
+                    )
+                    .with_color(theme.active_ui_text_color().into())
+                    .finish(),
+                );
+
+            Container::new(row.finish())
+                .with_background(background)
+                .with_padding_left(10.)
+                .with_padding_right(10.)
+                .with_padding_top(4.)
+                .with_padding_bottom(4.)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                .with_border(Border::all(1.).with_border_fill(theme.surface_3()))
+                .finish()
+        })
+        .with_cursor(warpui::platform::Cursor::PointingHand)
+        .on_click(move |ctx, _app, _position| {
+            ctx.dispatch_typed_action(action.clone());
+        })
+        .finish()
+    }
+
+    fn removed_change_bounds_for_line_range(
+        &self,
+        target_range: &Range<LineCount>,
+    ) -> Option<(f32, f32)> {
+        if target_range.start != target_range.end {
+            return None;
+        }
+
+        // Non-empty ranges are current-buffer rows and must be painted with buffer line offsets.
+        // Removed rows are temporary render blocks with no buffer row, so hover comments encode
+        // them as a zero-width anchor range and resolve their actual painted bounds here.
+        self.gutter_elements
+            .as_ref()?
+            .iter()
+            .filter(|element| {
+                matches!(
+                    element.element_type,
+                    GutterElementType::DiffHunk { hunk: Some(_), .. }
+                ) && matches!(
+                    element.element_type,
+                    GutterElementType::DiffHunk {
+                        change_type: ChangeType::Remove,
+                        ..
+                    }
+                ) && element.line.line_number() == Some(target_range.start)
+            })
+            .fold(None, |bounds: Option<(f32, f32)>, element| {
+                let start = element.offset.as_f32();
+                let end = start + element.height;
+                Some(match bounds {
+                    Some((min_start, max_end)) => (min_start.min(start), max_end.max(end)),
+                    None => (start, end),
+                })
+            })
+    }
+
+    fn change_type_for_element(element: &GutterElement) -> Option<ChangeType> {
+        match element.element_type {
+            GutterElementType::DiffHunk {
+                hunk: Some(_),
+                change_type,
+            } => Some(change_type),
+            _ => None,
+        }
+    }
+
+    fn is_same_change_block_element(
+        element: &GutterElement,
+        change_type: ChangeType,
+        hunk_range: &Range<LineCount>,
+    ) -> bool {
+        Self::change_type_for_element(element) == Some(change_type)
+            && element.line.line_range() == hunk_range
+    }
+
+    fn change_block_target_for_hovered_line(
+        gutter_elements: &[GutterElement],
+        hovered_line: &EditorLineLocation,
+    ) -> Option<ChangeBlockTarget> {
+        let hovered_index = gutter_elements.iter().position(|element| {
+            element.line.is_same_line(hovered_line)
+                && Self::change_type_for_element(element).is_some()
+        })?;
+        let change_type = Self::change_type_for_element(&gutter_elements[hovered_index])?;
+        let hunk_range = gutter_elements[hovered_index].line.line_range().clone();
+
+        // The user-facing target is the contiguous changed-row block under the hover, not the
+        // whole git hunk. The full hunk remains useful context for agents, but using it here would
+        // make a one-line comment visually highlight unrelated changed rows in the same hunk.
+        let mut start_index = hovered_index;
+        while start_index > 0
+            && Self::is_same_change_block_element(
+                &gutter_elements[start_index - 1],
+                change_type,
+                &hunk_range,
+            )
+        {
+            start_index -= 1;
+        }
+
+        let mut end_index = hovered_index + 1;
+        while end_index < gutter_elements.len()
+            && Self::is_same_change_block_element(
+                &gutter_elements[end_index],
+                change_type,
+                &hunk_range,
+            )
+        {
+            end_index += 1;
+        }
+
+        let mut bounds: Option<(f32, f32)> = None;
+        let mut current_line_range: Option<Range<LineCount>> = None;
+        for element in &gutter_elements[start_index..end_index] {
+            let start = element.offset.as_f32();
+            let end = start + element.height;
+            bounds = Some(match bounds {
+                Some((min_start, max_end)) => (min_start.min(start), max_end.max(end)),
+                None => (start, end),
+            });
+
+            if let EditorLineLocation::Current { line_number, .. } = &element.line {
+                current_line_range = Some(match current_line_range {
+                    Some(range) => range.start.min(*line_number)..range.end.max(*line_number + 1),
+                    None => *line_number..*line_number + 1,
+                });
+            }
+        }
+
+        let line_range = match change_type {
+            ChangeType::Add => current_line_range.unwrap_or(hunk_range),
+            ChangeType::Remove => hovered_line
+                .line_number()
+                .map(|line_number| line_number..line_number)
+                .unwrap_or(hunk_range),
+        };
+
+        Some(ChangeBlockTarget {
+            line_range,
+            bounds: bounds?,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_gutter_element(
         &self,
@@ -1308,6 +1530,41 @@ impl<V: EditorView> Element for EditorWrapper<V> {
             }
         }
 
+        self.hunk_comment_toolbar = None;
+        if self.comment_button.is_some() && self.comment_box.is_none() {
+            let hovered_line = self.state_handle.hovered_diff_hunk.lock().clone();
+            if let (Some(gutter_elements), Some(hovered_line)) =
+                (gutter_elements.as_ref(), hovered_line)
+            {
+                if let Some(change_block) =
+                    Self::change_block_target_for_hovered_line(gutter_elements, &hovered_line)
+                {
+                    let appearance = Appearance::as_ref(app);
+                    let mut element = self.render_hunk_comment_toolbar(
+                        &hovered_line,
+                        change_block.line_range,
+                        appearance,
+                    );
+                    let toolbar_size = element.layout(
+                        SizeConstraint {
+                            min: vec2f(0., 0.),
+                            max: size,
+                        },
+                        ctx,
+                        app,
+                    );
+                    let min_x = GUTTER_WIDTH + HUNK_COMMENT_TOOLBAR_RIGHT_PADDING;
+                    let x = (size.x() - toolbar_size.x() - HUNK_COMMENT_TOOLBAR_RIGHT_PADDING)
+                        .max(min_x);
+                    let y = change_block.bounds.0 + HUNK_COMMENT_TOOLBAR_TOP_PADDING;
+                    self.hunk_comment_toolbar = Some(HunkCommentToolbar {
+                        element,
+                        offset: vec2f(x, y),
+                    });
+                }
+            }
+        }
+
         self.gutter_elements = gutter_elements;
         self.element_size = Some(size);
         size
@@ -1353,6 +1610,91 @@ impl<V: EditorView> Element for EditorWrapper<V> {
                         vec2f(wrapper_size.x(), (end_y - start_y).as_f32()),
                     ))
                     .with_background(decoration.overlay);
+            }
+
+            let theme = Appearance::as_ref(app).theme();
+            for (range, marker_target) in self.saved_comments.iter().filter_map(|comment| {
+                Some((
+                    comment.selection_line_range()?,
+                    comment.selection_marker_target()?,
+                ))
+            }) {
+                let buffer_bounds = || {
+                    (range.start < range.end).then(|| {
+                        let start_y = content.y_offset_at_line(range.start);
+                        let end_y = content.y_offset_at_line(range.end);
+                        (
+                            (start_y - y_adjustment).as_f32(),
+                            (end_y - start_y).as_f32(),
+                        )
+                    })
+                };
+                let bounds = match marker_target {
+                    CommentMarkerTarget::TextRange => buffer_bounds(),
+                    CommentMarkerTarget::ChangeBlock => self
+                        .removed_change_bounds_for_line_range(range)
+                        .or_else(buffer_bounds),
+                };
+                let Some((y, height)) = bounds else {
+                    continue;
+                };
+
+                ctx.scene
+                    .draw_rect_without_hit_recording(RectF::new(
+                        origin + vec2f(0., y),
+                        vec2f(wrapper_size.x(), height),
+                    ))
+                    .with_background(internal_colors::accent_overlay_1(theme));
+
+                ctx.scene
+                    .draw_rect_without_hit_recording(RectF::new(
+                        origin + vec2f(0., y),
+                        vec2f(2., height),
+                    ))
+                    .with_background(theme.accent());
+            }
+
+            if let Some(range) = self
+                .comment_box
+                .as_ref()
+                .and_then(CommentBox::current_line_range)
+            {
+                let buffer_bounds = || {
+                    (range.start < range.end).then(|| {
+                        let start_y = content.y_offset_at_line(range.start);
+                        let end_y = content.y_offset_at_line(range.end);
+                        (
+                            (start_y - y_adjustment).as_f32(),
+                            (end_y - start_y).as_f32(),
+                        )
+                    })
+                };
+                let marker_target = self
+                    .comment_box
+                    .as_ref()
+                    .and_then(|comment_box| comment_box.marker_target);
+                let bounds = match marker_target {
+                    Some(CommentMarkerTarget::ChangeBlock) => self
+                        .removed_change_bounds_for_line_range(&range)
+                        .or_else(buffer_bounds),
+                    Some(CommentMarkerTarget::TextRange) | None => buffer_bounds(),
+                };
+
+                if let Some((y, height)) = bounds {
+                    ctx.scene
+                        .draw_rect_without_hit_recording(RectF::new(
+                            origin + vec2f(0., y),
+                            vec2f(wrapper_size.x(), height),
+                        ))
+                        .with_background(internal_colors::accent_overlay_2(theme));
+
+                    ctx.scene
+                        .draw_rect_without_hit_recording(RectF::new(
+                            origin + vec2f(0., y),
+                            vec2f(3., height),
+                        ))
+                        .with_background(theme.accent());
+                }
             }
         }
 
@@ -1491,14 +1833,9 @@ impl<V: EditorView> Element for EditorWrapper<V> {
             ctx.scene.stop_layer();
 
             if FeatureFlag::InlineCodeReview.is_enabled() {
-                if let Some(comment_box) = &mut self.comment_box {
+                if self.comment_box.is_some() {
                     if let Some((offset, height)) = inline_comment_gutter_element {
                         let gutter_origin = origin + vec2f(0., offset);
-
-                        // Highlight the selected line.
-                        comment_box
-                            .line_highlight_element
-                            .paint(gutter_origin, ctx, app);
 
                         // Cache a single pixel where the comment editor would be located
                         // if were to render it within this element.
@@ -1527,6 +1864,10 @@ impl<V: EditorView> Element for EditorWrapper<V> {
             }
         }
 
+        if let Some(toolbar) = &mut self.hunk_comment_toolbar {
+            toolbar.element.paint(origin + toolbar.offset, ctx, app);
+        }
+
         self.child_max_z_index = Some(ctx.scene.max_active_z_index());
     }
 
@@ -1550,6 +1891,12 @@ impl<V: EditorView> Element for EditorWrapper<V> {
         else {
             return false;
         };
+
+        if let Some(toolbar) = &mut self.hunk_comment_toolbar {
+            if toolbar.element.dispatch_event(event, ctx, app) {
+                return true;
+            }
+        }
 
         // Then, dispatch events to gutter elements that are in the hovered range
         // This is important for Hoverable elements like the plus button
@@ -1592,6 +1939,11 @@ impl<V: EditorView> Element for EditorWrapper<V> {
                     let in_bound = self
                         .gutter_element_range_containing_position(*position, false)
                         .is_some();
+                    if !in_bound {
+                        *self.state_handle.hovered_diff_hunk.lock() = None;
+                        self.hunk_comment_toolbar = None;
+                        ctx.notify();
+                    }
                     self.state_handle
                         .in_click
                         .store(in_bound, Ordering::Relaxed);

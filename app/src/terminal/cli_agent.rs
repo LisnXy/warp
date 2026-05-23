@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ai::skills::SkillProvider;
 use enum_iterator::Sequence;
@@ -16,6 +17,7 @@ use warp_cli::agent::Harness;
 use warp_completer::parsers::simple::top_level_command;
 use warp_editor::content::buffer::Buffer;
 use warp_editor::content::markdown::MarkdownStyle;
+use warp_editor::render::model::LineCount;
 use warp_util::path::EscapeChar;
 use warpui::{AppContext, SingletonEntity};
 
@@ -421,9 +423,45 @@ pub fn build_review_prompt(review: &AgentReviewCommentBatch) -> String {
             AttachedReviewCommentTarget::Line {
                 absolute_file_path,
                 line,
+                selection,
                 ..
             } => {
                 let path = absolute_file_path.display_path();
+                if let Some(selection) = selection {
+                    let start = selection.line_range.start.as_usize() + 1;
+                    let end = selection.line_range.end.as_usize();
+                    if selection.selected_text.is_empty() {
+                        if let Some(hunk) = review_diff_hunk_for_selection(
+                            &review.diff_set,
+                            &path,
+                            &selection.line_range,
+                        ) {
+                            text.push_str(&format!(
+                                "\n- {path} target change in hunk (+{} -{}):\n```diff\n{}\n```\nComment: {body}",
+                                hunk.lines_added,
+                                hunk.lines_removed,
+                                hunk.diff_content,
+                            ));
+                        } else {
+                            text.push_str(&format!(
+                                "\n- {path} target change in hunk -- run `git diff` to see surrounding context: {body}",
+                            ));
+                        }
+                    } else if start == end
+                        && !selection.selected_text.is_empty()
+                        && !selection.selected_text.contains('\n')
+                    {
+                        text.push_str(&format!(
+                            "\n- {path} L{start} selected_text={:?}: {body}",
+                            selection.selected_text,
+                        ));
+                    } else if start == end {
+                        text.push_str(&format!("\n- {path} L{start}: {body}"));
+                    } else {
+                        text.push_str(&format!("\n- {path} L{start}-L{end}: {body}"));
+                    }
+                    continue;
+                }
                 match line {
                     EditorLineLocation::Current { line_number, .. } => {
                         let n = line_number.as_usize() + 1;
@@ -463,6 +501,27 @@ pub fn build_review_prompt(review: &AgentReviewCommentBatch) -> String {
     }
 
     text
+}
+
+fn review_diff_hunk_for_selection<'a>(
+    diff_set: &'a HashMap<String, Vec<DiffSetHunk>>,
+    path: &str,
+    line_range: &Range<LineCount>,
+) -> Option<&'a DiffSetHunk> {
+    diff_set
+        .iter()
+        .find(|(file_key, _)| path.ends_with(file_key.as_str()))
+        .and_then(|(_, hunks)| {
+            hunks
+                .iter()
+                .find(|hunk| hunk.line_range == *line_range)
+                .or_else(|| {
+                    hunks.iter().find(|hunk| {
+                        hunk.line_range.start <= line_range.end
+                            && line_range.start <= hunk.line_range.end
+                    })
+                })
+        })
 }
 
 fn export_review_comment_for_cli_prompt(comment: &str) -> String {

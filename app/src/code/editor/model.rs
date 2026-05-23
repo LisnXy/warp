@@ -70,7 +70,9 @@ use super::diff::{
 use super::line::EditorLineLocation;
 use crate::appearance::Appearance;
 use crate::code::editor::line_iterator::LineIterator;
-use crate::code_review::comments::{CommentId, CommentOrigin, LineDiffContent};
+use crate::code_review::comments::{
+    CommentId, CommentOrigin, LineDiffContent, ReviewCommentSelection,
+};
 use crate::editor::InteractionState;
 use crate::notebooks::editor::model::word_unit;
 use crate::themes::theme::AnsiColorIdentifier;
@@ -3824,9 +3826,21 @@ impl CoreEditorModel for CodeEditorModel {
 
 impl CodeEditorModel {
     pub fn open_comment_line(&mut self, line: &EditorLineLocation, ctx: &mut ModelContext<Self>) {
+        self.open_comment_line_with_selection(line, None, ctx);
+    }
+
+    pub fn open_comment_line_with_selection(
+        &mut self,
+        line: &EditorLineLocation,
+        selection: Option<ReviewCommentSelection>,
+        ctx: &mut ModelContext<Self>,
+    ) {
         self.comments.update(ctx, |comments, ctx| {
             comments.pending_comment = PendingComment::Open { line: line.clone() };
-            ctx.emit(PendingCommentEvent::NewPendingComment(line.clone()));
+            ctx.emit(PendingCommentEvent::NewPendingComment {
+                line: line.clone(),
+                selection,
+            });
         });
     }
 
@@ -3834,6 +3848,7 @@ impl CodeEditorModel {
         &mut self,
         id: &CommentId,
         line: &EditorLineLocation,
+        selection: Option<ReviewCommentSelection>,
         comment_text: &str,
         origin: &CommentOrigin,
         ctx: &mut ModelContext<Self>,
@@ -3843,6 +3858,7 @@ impl CodeEditorModel {
             ctx.emit(PendingCommentEvent::ReopenPendingComment {
                 id: *id,
                 line: line.to_owned(),
+                selection,
                 comment_text: comment_text.to_owned(),
                 origin: origin.to_owned(),
             });

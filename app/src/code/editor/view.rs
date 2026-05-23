@@ -29,7 +29,7 @@ use warp_editor::render::element::{
 };
 use warp_editor::render::model::{
     AutoScrollMode, BlockSpacing, Decoration, ExpansionType, LineCount, ParagraphStyles,
-    RichTextStyles, CODE_EDITOR_HIDDEN_SECTION_EXPANSION_LINES,
+    RenderLineLocation, RichTextStyles, CODE_EDITOR_HIDDEN_SECTION_EXPANSION_LINES,
 };
 use warp_editor::search::{SearchEvent, Searcher, MATCH_FILL, SELECTED_MATCH_FILL};
 use warp_util::content_version::ContentVersion;
@@ -74,7 +74,7 @@ use crate::code::{
     DiffResult, NoopCommentEditorProvider, NoopFindReferencesCardProvider,
     ShowCommentEditorProvider, ShowFindReferencesCardProvider,
 };
-use crate::code_review::comments::{CommentId, CommentOrigin};
+use crate::code_review::comments::{CommentId, CommentOrigin, ReviewCommentSelection};
 use crate::editor::InteractionState;
 use crate::features::FeatureFlag;
 use crate::notebooks::editor::rich_text_styles;
@@ -192,12 +192,38 @@ struct CodeEditorViewDisplayOptions {
 pub(super) struct SavedComment {
     uuid: CommentId,
     location: EditorLineLocation,
+    selection_line_range: Option<Range<LineCount>>,
+    selection_marker_target: Option<CommentMarkerTarget>,
     mouse_state: MouseStateHandle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommentMarkerTarget {
+    TextRange,
+    ChangeBlock,
+}
+
+impl CommentMarkerTarget {
+    fn from_selection(selection: &ReviewCommentSelection) -> Self {
+        if selection.selected_text.is_empty() {
+            Self::ChangeBlock
+        } else {
+            Self::TextRange
+        }
+    }
 }
 
 impl SavedComment {
     pub fn location(&self) -> &EditorLineLocation {
         &self.location
+    }
+
+    pub fn selection_line_range(&self) -> Option<&Range<LineCount>> {
+        self.selection_line_range.as_ref()
+    }
+
+    pub fn selection_marker_target(&self) -> Option<CommentMarkerTarget> {
+        self.selection_marker_target
     }
 
     pub fn mouse_state(&self) -> &MouseStateHandle {
@@ -273,6 +299,8 @@ pub struct CodeEditorView {
     last_search_direction: Direction,
     active_comment_editor: ViewHandle<CommentEditor>,
     comment_opened_from_selection: bool,
+    active_comment_selection_range: Option<Range<LineCount>>,
+    active_comment_marker_target: Option<CommentMarkerTarget>,
     /// TODO: maybe turn into a map for fast UUID or range lookup
     comment_locations: Vec<SavedComment>,
     /// Save position of the comment button rendered within this code editor view.
@@ -419,6 +447,8 @@ impl CodeEditorView {
             last_search_direction: Direction::Forward,
             active_comment_editor: comment_editor,
             comment_opened_from_selection: false,
+            active_comment_selection_range: None,
+            active_comment_marker_target: None,
             comment_save_position_id: format!("code_editor_comment_{}", ctx.view_id()),
             show_comment_editor_provider: render_options.show_comment_editor_provider,
             find_references_save_position_id: format!(
@@ -595,6 +625,50 @@ impl CodeEditorView {
         let lens = RichTextElementLens::<Self>::new(
             line_range.start.into_render_line_location()
                 ..line_range.end.into_render_line_location(),
+            render_state.clone(),
+            self.self_handle.clone(),
+            Default::default(),
+        );
+
+        let line_number_config = self.line_number_config(ctx);
+
+        let diff_status = if self.display_options.can_show_diff_ui {
+            self.model.as_ref(ctx).diff_status(ctx)
+        } else {
+            DiffStatus::default()
+        };
+
+        EditorWrapper::new(
+            InnerEditor::Lens(lens),
+            self.display_options.vertical_expansion_behavior,
+            line_number_config,
+            diff_status,
+            Default::default(), /* Do not reuse the same hover state handle as the editor view */
+            Box::new(|_, _| {}),
+            false,
+            self.model.as_ref(ctx).diff_navigation_state().clone(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            vec![],
+            false,
+            self.display_options.gutter_hover_target,
+            self.comment_save_position_id.clone(),
+            self.find_references_save_position_id.clone(),
+        )
+        .finish()
+    }
+
+    pub fn lens_for_current_line_range(
+        &self,
+        line_range: Range<LineCount>,
+        ctx: &AppContext,
+    ) -> Box<dyn Element> {
+        let render_state = self.model.as_ref(ctx).render_state();
+        let lens = RichTextElementLens::<Self>::new(
+            RenderLineLocation::Current(line_range.start)
+                ..RenderLineLocation::Current(line_range.end),
             render_state.clone(),
             self.self_handle.clone(),
             Default::default(),
@@ -1123,12 +1197,13 @@ impl CodeEditorView {
                 id,
                 comment_text,
                 line,
+                selection,
             } => {
                 let Some(line) = line else {
                     debug_assert!(false, "Comment saved event missing line information");
                     return;
                 };
-                self.save_comment(*id, comment_text, line, ctx);
+                self.save_comment(*id, comment_text, line, selection.clone(), ctx);
             }
             CommentEditorEvent::CloseEditor => {
                 // Close the comment editor by updating the pending comment state to Closed
@@ -1141,6 +1216,8 @@ impl CodeEditorView {
                     self.comment_opened_from_selection = false;
                     self.clear_selection(ctx);
                 }
+                self.active_comment_selection_range = None;
+                self.active_comment_marker_target = None;
                 ctx.notify();
             }
             CommentEditorEvent::DeleteComment { id } => {
@@ -1154,6 +1231,7 @@ impl CodeEditorView {
         id: Option<CommentId>,
         comment_text: &str,
         line: &EditorLineLocation,
+        selection: Option<ReviewCommentSelection>,
         ctx: &mut ViewContext<Self>,
     ) {
         let line_content = self.model.as_ref(ctx).get_diff_content_for_line(line, ctx);
@@ -1163,16 +1241,33 @@ impl CodeEditorView {
                 id,
                 line.to_owned(),
                 line_content,
+                selection,
                 comment_text.to_owned(),
             ),
-            None => {
-                EditorReviewComment::new(line.to_owned(), line_content, comment_text.to_owned())
-            }
+            None => match selection {
+                Some(selection) => EditorReviewComment::new_with_selection(
+                    line.to_owned(),
+                    line_content,
+                    selection,
+                    comment_text.to_owned(),
+                ),
+                None => {
+                    EditorReviewComment::new(line.to_owned(), line_content, comment_text.to_owned())
+                }
+            },
         };
 
         self.comment_locations.push(SavedComment {
             uuid: review_comment.id,
             location: line.to_owned(),
+            selection_line_range: review_comment
+                .selection
+                .as_ref()
+                .map(|selection| selection.line_range.clone()),
+            selection_marker_target: review_comment
+                .selection
+                .as_ref()
+                .map(CommentMarkerTarget::from_selection),
             mouse_state: MouseStateHandle::default(),
         });
 
@@ -1193,6 +1288,14 @@ impl CodeEditorView {
             self.comment_locations.push(SavedComment {
                 uuid: comment.id,
                 location: comment.line.clone(),
+                selection_line_range: comment
+                    .selection
+                    .as_ref()
+                    .map(|selection| selection.line_range.clone()),
+                selection_marker_target: comment
+                    .selection
+                    .as_ref()
+                    .map(CommentMarkerTarget::from_selection),
                 mouse_state: MouseStateHandle::default(),
             });
         }
@@ -1428,7 +1531,19 @@ impl CodeEditorView {
             return false;
         };
 
+        // Buffer points report rows as 1-indexed in this editor stack, while RenderState line
+        // locations and review metadata use 0-indexed LineCount. Keep the conversion local so
+        // callers that need user-facing line numbers can keep using selected_lines() unchanged.
+        let start_line = start_line.saturating_sub(1);
         let line_number = LineCount::from(start_line as usize);
+        let selected_text = self.selected_text(ctx).unwrap_or_default();
+        let selected_line_count = selected_text.lines().count().max(1);
+        let selection = ReviewCommentSelection {
+            line_range: LineCount::from(start_line as usize)
+                ..LineCount::from(start_line as usize + selected_line_count),
+            selected_text,
+        };
+        let selection_line_range = selection.line_range.clone();
         let diff_status = self.model.as_ref(ctx).diff_status(ctx);
         let line_range = diff_status
             .added_diff_range(line_number)
@@ -1439,8 +1554,10 @@ impl CodeEditorView {
         };
 
         self.comment_opened_from_selection = true;
+        self.active_comment_selection_range = Some(selection_line_range);
+        self.active_comment_marker_target = Some(CommentMarkerTarget::TextRange);
         self.model.update(ctx, |model, ctx| {
-            model.open_comment_line(&line, ctx);
+            model.open_comment_line_with_selection(&line, Some(selection), ctx);
         });
         ctx.emit(CodeEditorEvent::CommentEditorOpened);
         ctx.focus(&self.active_comment_editor);
@@ -2129,6 +2246,7 @@ impl CodeEditorView {
         &mut self,
         id: &CommentId,
         location: &EditorLineLocation,
+        selection: Option<ReviewCommentSelection>,
         comment_text: &str,
         origin: &CommentOrigin,
         ctx: &mut ViewContext<Self>,
@@ -2146,11 +2264,18 @@ impl CodeEditorView {
             return;
         }
 
+        self.active_comment_selection_range = selection
+            .as_ref()
+            .map(|selection| selection.line_range.clone());
+        self.active_comment_marker_target =
+            selection.as_ref().map(CommentMarkerTarget::from_selection);
+
         self.active_comment_editor
             .update(ctx, |comment_editor, ctx| {
                 comment_editor.reopen_saved_comment(
                     id,
                     Some(location.clone()),
+                    selection.clone(),
                     comment_text,
                     origin,
                     ctx,
@@ -2158,7 +2283,7 @@ impl CodeEditorView {
             });
 
         self.model.update(ctx, |editor_model, ctx| {
-            editor_model.reopen_comment_line(id, location, comment_text, origin, ctx);
+            editor_model.reopen_comment_line(id, location, selection, comment_text, origin, ctx);
         });
         ctx.emit(CodeEditorEvent::CommentEditorOpened);
 
@@ -2283,7 +2408,12 @@ impl View for CodeEditorView {
             .pending_comment;
         // Check if there's an open comment in the model and set the comment box
         if let PendingComment::Open { line, .. } = pending_comment {
-            code_editor.set_comment_box(line.clone(), app);
+            code_editor.set_comment_box(
+                line.clone(),
+                self.active_comment_selection_range.clone(),
+                self.active_comment_marker_target,
+                app,
+            );
         }
 
         // Set find references anchor if there's an active request
@@ -2352,10 +2482,41 @@ impl View for CodeEditorView {
             // Render the open comment editor.
             if let PendingComment::Open { line, .. } = pending_comment {
                 let render_state_ref = render_state.as_ref(app);
-                let vertical_offset = render_state_ref
-                    .vertical_offset_at_render_location(line.clone().into_render_line_location())
-                    .unwrap_or_default()
-                    + render_state_ref.styles().base_line_height();
+                let vertical_offset = if let Some(range) = &self.active_comment_selection_range {
+                    let is_removed_change_block = self.active_comment_marker_target
+                        == Some(CommentMarkerTarget::ChangeBlock)
+                        && range.start == range.end;
+                    let render_location = if is_removed_change_block {
+                        line.clone().into_render_line_location()
+                    } else {
+                        RenderLineLocation::Current(range.end)
+                    };
+
+                    render_state_ref
+                        .vertical_offset_at_render_location(render_location)
+                        .map(|offset| {
+                            if is_removed_change_block {
+                                offset + render_state_ref.styles().base_line_height()
+                            } else {
+                                offset
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            render_state_ref
+                                .vertical_offset_at_render_location(
+                                    line.clone().into_render_line_location(),
+                                )
+                                .unwrap_or_default()
+                                + render_state_ref.styles().base_line_height()
+                        })
+                } else {
+                    render_state_ref
+                        .vertical_offset_at_render_location(
+                            line.clone().into_render_line_location(),
+                        )
+                        .unwrap_or_default()
+                        + render_state_ref.styles().base_line_height()
+                };
 
                 let line_location = app.element_position_by_id_at_last_frame(
                     self.window_id,

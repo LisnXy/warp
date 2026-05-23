@@ -1691,6 +1691,7 @@ impl CodeReviewView {
                 editor.reopen_saved_comment(
                     &comment.id,
                     None,
+                    None,
                     &comment.content,
                     &comment.origin,
                     ctx,
@@ -1762,6 +1763,7 @@ impl CodeReviewView {
             AttachedReviewCommentTarget::Line {
                 absolute_file_path,
                 line,
+                selection,
                 ..
             } => {
                 let Some((editor_index, file_state)) = self.editor_for_comment(&comment, state)
@@ -1786,6 +1788,7 @@ impl CodeReviewView {
                         editor.open_existing_comment(
                             &comment.id,
                             line,
+                            selection.clone(),
                             &comment.content,
                             comment.origin(),
                             ctx,
@@ -2794,6 +2797,22 @@ impl CodeReviewView {
         )
     }
 
+    pub fn editor_lens_for_current_line_range(
+        &self,
+        path: &LocalOrRemotePath,
+        line_range: Range<LineCount>,
+        ctx: &AppContext,
+    ) -> Option<Box<dyn Element>> {
+        let editor = self.editor_for_path(path, ctx)?;
+        Some(
+            editor
+                .as_ref(ctx)
+                .editor()
+                .as_ref(ctx)
+                .lens_for_current_line_range(line_range, ctx),
+        )
+    }
+
     /// Get the terminal view for the current repo. Returns None if no repo or no terminal.
     pub fn terminal_view(&self, app: &AppContext) -> Option<ViewHandle<TerminalView>> {
         self.terminal_view.as_ref().and_then(|tv| tv.upgrade(app))
@@ -3213,7 +3232,9 @@ impl CodeReviewView {
                     return;
                 };
                 match &existing_comment.target {
-                    AttachedReviewCommentTarget::Line { line, .. } => {
+                    AttachedReviewCommentTarget::Line {
+                        line, selection, ..
+                    } => {
                         let comment_text = &existing_comment.content;
                         let origin = &existing_comment.origin;
                         editor.update(ctx, |local_code_editor, ctx| {
@@ -3221,6 +3242,7 @@ impl CodeReviewView {
                                 code_editor.open_existing_comment(
                                     comment_id,
                                     line,
+                                    selection.clone(),
                                     comment_text,
                                     origin,
                                     ctx,
@@ -3493,6 +3515,7 @@ impl CodeReviewView {
                     absolute_file_path,
                     line,
                     content,
+                    selection,
                 } = &comment.target
                 else {
                     // File-level comments with matching editors pass through unchanged.
@@ -3519,6 +3542,7 @@ impl CodeReviewView {
                         absolute_file_path: absolute_file_path.clone(),
                         line: new_location,
                         content: new_content,
+                        selection: selection.clone(),
                     };
                 }
 
@@ -4257,21 +4281,38 @@ impl CodeReviewView {
                     absolute_file_path,
                     line,
                     content,
+                    selection,
                 } => {
                     if let Some(line_number) = line.line_number() {
-                        let hunk = DiffSetHunk {
-                            line_range: line_number..line_number + 1,
-                            diff_content: content.content.clone(),
-                            lines_added: content.lines_added.as_u32(),
-                            lines_removed: content.lines_removed.as_u32(),
-                        };
-
                         // Build a host-aware repo-relative key when possible;
                         // fall back to the display path for cross-host or
                         // out-of-repo edge cases.
                         let file_key = repo_path
                             .and_then(|repo_path| repo_path.strip_repo_prefix(absolute_file_path))
                             .unwrap_or_else(|| absolute_file_path.display_path());
+                        let line_range = selection
+                            .as_ref()
+                            .map(|selection| selection.line_range.clone())
+                            .unwrap_or(line_number..line_number + 1);
+                        let hunk = selection
+                            .as_ref()
+                            .filter(|selection| selection.selected_text.is_empty())
+                            .and_then(|_| {
+                                self.extract_diff_hunk_data(&file_key, &line_range).map(
+                                    |(diff_hunk, lines_added, lines_removed)| DiffSetHunk {
+                                        line_range: line_range.clone(),
+                                        diff_content: self.format_diff_hunk_content(&diff_hunk),
+                                        lines_added,
+                                        lines_removed,
+                                    },
+                                )
+                            })
+                            .unwrap_or_else(|| DiffSetHunk {
+                                line_range,
+                                diff_content: content.content.clone(),
+                                lines_added: content.lines_added.as_u32(),
+                                lines_removed: content.lines_removed.as_u32(),
+                            });
 
                         diff_set.entry(file_key).or_default().push(hunk);
                     }
@@ -6126,20 +6167,18 @@ impl CodeReviewView {
                 let hunk_end = hunk_start + hunk.lines.len();
 
                 if requested_start <= hunk_end && requested_end >= hunk_start {
-                    // Filter the hunk lines to only include those within the requested range
                     let mut filtered_lines = Vec::new();
                     let mut current_line = hunk.new_start_line;
                     let mut lines_added = 0u32;
                     let mut lines_removed = 0u32;
 
                     for line in &hunk.lines {
-                        // For additions and context lines, check if they're in the requested range
+                        // For additions and context lines, check if they're in the requested range.
                         let include_line = match line.line_type {
                             DiffLineType::Add | DiffLineType::Context => {
                                 current_line >= requested_start && current_line < requested_end
                             }
                             DiffLineType::Delete => {
-                                // Include deletions if they're relevant to the range.
                                 // CODE-1638: Deletion hunks are anchored to the line after the removed line,
                                 // so allow one extra line past requested_end.
                                 current_line >= requested_start && current_line <= requested_end
@@ -6156,24 +6195,23 @@ impl CodeReviewView {
                             }
                         }
 
-                        // Advance line counter for non-deletion lines
+                        // Advance line counter for non-deletion lines.
                         if !matches!(line.line_type, DiffLineType::Delete) {
                             current_line += 1;
                         }
                     }
 
-                    // Create a filtered hunk with only the relevant lines
-                    let filtered_hunk = DiffHunk {
+                    let target_hunk = DiffHunk {
                         old_start_line: hunk.old_start_line,
                         old_line_count: hunk.old_line_count,
-                        new_start_line: requested_start,
-                        new_line_count: filtered_lines.len(),
+                        new_start_line: hunk.new_start_line,
+                        new_line_count: hunk.new_line_count,
                         lines: filtered_lines,
                         unified_diff_start: hunk.unified_diff_start,
                         unified_diff_end: hunk.unified_diff_end,
                     };
 
-                    return Some((filtered_hunk, lines_added, lines_removed));
+                    return Some((target_hunk, lines_added, lines_removed));
                 }
             }
         }
@@ -6182,7 +6220,7 @@ impl CodeReviewView {
 
     /// Format a diff hunk into a standard diff format string
     fn format_diff_hunk_content(&self, hunk: &DiffHunk) -> String {
-        let mut diff_lines = Vec::new();
+        let mut diff_lines = vec![format_unified_hunk_header(hunk)];
 
         for line in &hunk.lines {
             match line.line_type {
@@ -6836,6 +6874,22 @@ fn file_line_for_open(file_diff: &FileDiff) -> Option<usize> {
         }
         None
     })
+}
+
+fn format_unified_hunk_header(hunk: &DiffHunk) -> String {
+    format!(
+        "@@ -{} +{} @@",
+        format_hunk_range(hunk.old_start_line, hunk.old_line_count),
+        format_hunk_range(hunk.new_start_line, hunk.new_line_count),
+    )
+}
+
+fn format_hunk_range(start_line: usize, line_count: usize) -> String {
+    if line_count == 1 {
+        start_line.to_string()
+    } else {
+        format!("{start_line},{line_count}")
+    }
 }
 
 impl Entity for CodeReviewView {

@@ -467,6 +467,16 @@ impl CommentViewCard {
                 .and_then(|rp| rp.strip_repo_prefix(p))
                 .unwrap_or_else(|| p.display_path())
         });
+        if let (Some(path), Some(selection_range)) =
+            (file_path.as_ref(), source.target.selection_line_range())
+        {
+            let start = selection_range.start.as_u32() + 1;
+            let end = selection_range.end.as_u32();
+            if start != end {
+                return format!("{path}:{start}-{end}");
+            }
+        }
+
         let line_number = source.target.line_number().map(|lc| lc.as_u32() + 1);
 
         match (file_path, line_number) {

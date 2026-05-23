@@ -25,8 +25,8 @@ use warpui::{AppContext, TypedActionView, ViewContext, WeakViewHandle};
 use crate::cmd_or_ctrl_shift;
 use crate::code::editor::line::EditorLineLocation;
 use crate::code::editor::model::CodeEditorModel;
-use crate::code::editor::view::{CodeEditorEvent, CodeEditorView, VimMode};
-use crate::code_review::comments::CommentId;
+use crate::code::editor::view::{CodeEditorEvent, CodeEditorView, CommentMarkerTarget, VimMode};
+use crate::code_review::comments::{CommentId, ReviewCommentSelection};
 use crate::editor::InteractionState;
 use crate::features::FeatureFlag;
 use crate::notebooks::editor::model::word_unit;
@@ -654,6 +654,11 @@ pub enum CodeEditorViewAction {
     NewCommentOnLine {
         line: EditorLineLocation,
     },
+    /// Open a comment for the hovered changed-row block.
+    NewCommentOnChangeBlock {
+        line: EditorLineLocation,
+        line_range: Range<LineCount>,
+    },
     CloseCommentEditor,
     RequestOpenSavedComment {
         uuid: CommentId,
@@ -801,6 +806,7 @@ impl CodeEditorViewAction {
             | Self::AddDiffHunkContext { .. }
             | Self::RevertDiffHunk { .. }
             | Self::NewCommentOnLine { .. }
+            | Self::NewCommentOnChangeBlock { .. }
             | Self::CloseCommentEditor
             | Self::RequestOpenSavedComment { .. }
             | Self::MouseHovered { .. }
@@ -1088,8 +1094,37 @@ impl TypedActionView for CodeEditorView {
             }
             NewCommentOnLine { line: line_info } => {
                 if FeatureFlag::InlineCodeReview.is_enabled() {
+                    self.active_comment_selection_range = None;
+                    self.active_comment_marker_target = None;
                     self.model.update(ctx, |model: &mut CodeEditorModel, ctx| {
                         model.open_comment_line(line_info, ctx);
+                    });
+                    ctx.emit(CodeEditorEvent::CommentEditorOpened);
+
+                    ctx.focus(&self.active_comment_editor);
+                    ctx.notify();
+                }
+            }
+            NewCommentOnChangeBlock {
+                line: line_info,
+                line_range,
+            } => {
+                if FeatureFlag::InlineCodeReview.is_enabled() {
+                    // Hover comments target the contiguous change block the user is pointing at.
+                    // The enclosing git hunk is still used later as agent context, but storing the
+                    // hunk range here would make the in-editor marker highlight unrelated changes.
+                    let selection = Some(ReviewCommentSelection {
+                        line_range: line_range.clone(),
+                        selected_text: String::new(),
+                    });
+
+                    self.comment_opened_from_selection = false;
+                    self.active_comment_selection_range = selection
+                        .as_ref()
+                        .map(|selection| selection.line_range.clone());
+                    self.active_comment_marker_target = Some(CommentMarkerTarget::ChangeBlock);
+                    self.model.update(ctx, |model: &mut CodeEditorModel, ctx| {
+                        model.open_comment_line_with_selection(line_info, selection, ctx);
                     });
                     ctx.emit(CodeEditorEvent::CommentEditorOpened);
 

@@ -1043,10 +1043,18 @@ impl CommentListView {
         if let AttachedReviewCommentTarget::Line {
             absolute_file_path,
             line,
+            selection,
             ..
         } = &card.source().target
         {
             let parent = self.parent.upgrade(ctx)?.as_ref(ctx);
+            if let Some(selection) = selection {
+                return parent.editor_lens_for_current_line_range(
+                    absolute_file_path,
+                    selection.line_range.clone(),
+                    ctx,
+                );
+            }
             let location = line.clone();
             parent.editor_lens_for_location(absolute_file_path, location.clone()..location, ctx)
         } else {

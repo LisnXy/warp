@@ -4,14 +4,19 @@ use warpui::{Entity, ModelContext};
 use crate::code::editor::line::EditorLineLocation;
 use crate::code_review::comments::{
     AttachedReviewComment, AttachedReviewCommentTarget, CommentId, CommentOrigin, LineDiffContent,
+    ReviewCommentSelection,
 };
 
 #[derive(Debug, Clone)]
 pub enum PendingCommentEvent {
-    NewPendingComment(EditorLineLocation),
+    NewPendingComment {
+        line: EditorLineLocation,
+        selection: Option<ReviewCommentSelection>,
+    },
     ReopenPendingComment {
         id: CommentId,
         line: EditorLineLocation,
+        selection: Option<ReviewCommentSelection>,
         comment_text: String,
         origin: CommentOrigin,
     },
@@ -45,6 +50,7 @@ pub struct EditorReviewComment {
     pub id: CommentId,
     pub line: EditorLineLocation,
     pub diff_content: LineDiffContent,
+    pub selection: Option<ReviewCommentSelection>,
     pub comment_content: String,
     pub last_update_time: DateTime<Local>,
 }
@@ -59,6 +65,23 @@ impl EditorReviewComment {
             id: CommentId::new(),
             line,
             diff_content,
+            selection: None,
+            comment_content,
+            last_update_time: Local::now(),
+        }
+    }
+
+    pub(crate) fn new_with_selection(
+        line: EditorLineLocation,
+        diff_content: LineDiffContent,
+        selection: ReviewCommentSelection,
+        comment_content: String,
+    ) -> Self {
+        Self {
+            id: CommentId::new(),
+            line,
+            diff_content,
+            selection: Some(selection),
             comment_content,
             last_update_time: Local::now(),
         }
@@ -68,12 +91,14 @@ impl EditorReviewComment {
         id: CommentId,
         line: EditorLineLocation,
         diff_content: LineDiffContent,
+        selection: Option<ReviewCommentSelection>,
         comment_content: String,
     ) -> Self {
         Self {
             id,
             line,
             diff_content,
+            selection,
             comment_content,
             last_update_time: Local::now(),
         }
@@ -85,10 +110,16 @@ impl TryFrom<AttachedReviewComment> for EditorReviewComment {
 
     fn try_from(comment: AttachedReviewComment) -> Result<Self, Self::Error> {
         match comment.target {
-            AttachedReviewCommentTarget::Line { content, line, .. } => Ok(EditorReviewComment {
+            AttachedReviewCommentTarget::Line {
+                content,
+                line,
+                selection,
+                ..
+            } => Ok(EditorReviewComment {
                 id: comment.id,
                 line,
                 diff_content: content,
+                selection,
                 comment_content: comment.content,
                 last_update_time: comment.last_update_time,
             }),

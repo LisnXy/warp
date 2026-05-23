@@ -16,6 +16,7 @@ use crate::code::buffer_location::LocalOrRemotePath;
 use crate::code::editor::line::EditorLineLocation;
 use crate::code_review::comments::{
     AttachedReviewComment, AttachedReviewCommentTarget, CommentOrigin, LineDiffContent,
+    ReviewCommentSelection,
 };
 use crate::server::ids::ServerId;
 use crate::server::server_api::team::MockTeamClient;
@@ -80,6 +81,7 @@ fn test_build_review_prompt_current_line_is_1_indexed() {
                 line_range: LineCount::from(0)..LineCount::from(1),
             },
             content: LineDiffContent::default(),
+            selection: None,
         },
         false,
     );
@@ -103,6 +105,7 @@ fn test_build_review_prompt_removed_line_is_1_indexed() {
                 index: 0,
             },
             content: LineDiffContent::default(),
+            selection: None,
         },
         false,
     );
@@ -123,6 +126,7 @@ fn test_build_review_prompt_collapsed_range_is_1_indexed_start() {
                 line_range: LineCount::from(4)..LineCount::from(10),
             },
             content: LineDiffContent::default(),
+            selection: None,
         },
         false,
     );
@@ -203,6 +207,7 @@ fn test_build_review_prompt_multiple_comments() {
                 line_range: LineCount::from(4)..LineCount::from(5),
             },
             content: LineDiffContent::default(),
+            selection: None,
         },
         false,
     );
@@ -210,6 +215,105 @@ fn test_build_review_prompt_multiple_comments() {
     let prompt = build_review_prompt(&batch(vec![c1, c2]));
     assert!(prompt.contains("/repo/a.rs L5: first"));
     assert!(prompt.contains("General: second"));
+}
+
+#[test]
+fn test_build_review_prompt_single_line_selection_includes_selected_text() {
+    let comment = make_comment(
+        "rename this",
+        AttachedReviewCommentTarget::Line {
+            absolute_file_path: local_path("/repo/a.rs"),
+            line: EditorLineLocation::Current {
+                line_number: LineCount::from(4),
+                line_range: LineCount::from(4)..LineCount::from(5),
+            },
+            content: LineDiffContent::default(),
+            selection: Some(ReviewCommentSelection {
+                line_range: LineCount::from(4)..LineCount::from(5),
+                selected_text: "old_name".to_string(),
+            }),
+        },
+        false,
+    );
+    let prompt = build_review_prompt(&batch(vec![comment]));
+    assert!(
+        prompt.contains("/repo/a.rs L5 selected_text=\"old_name\": rename this"),
+        "expected selected text in prompt, got: {prompt}",
+    );
+}
+
+#[test]
+fn test_build_review_prompt_multi_line_selection_uses_range_without_selected_text() {
+    let comment = make_comment(
+        "simplify this",
+        AttachedReviewCommentTarget::Line {
+            absolute_file_path: local_path("/repo/a.rs"),
+            line: EditorLineLocation::Current {
+                line_number: LineCount::from(4),
+                line_range: LineCount::from(4)..LineCount::from(5),
+            },
+            content: LineDiffContent::default(),
+            selection: Some(ReviewCommentSelection {
+                line_range: LineCount::from(4)..LineCount::from(6),
+                selected_text: "let a = 1;\nlet b = 2;".to_string(),
+            }),
+        },
+        false,
+    );
+    let prompt = build_review_prompt(&batch(vec![comment]));
+    assert!(
+        prompt.contains("/repo/a.rs L5-L6: simplify this"),
+        "expected selected range in prompt, got: {prompt}",
+    );
+    assert!(!prompt.contains("let a = 1;"));
+    assert!(!prompt.contains("selected_text"));
+}
+
+#[test]
+fn test_build_review_prompt_hunk_comment_includes_diff_block() {
+    let line_range = LineCount::from(21)..LineCount::from(22);
+    let comment = make_comment(
+        "WTF?",
+        AttachedReviewCommentTarget::Line {
+            absolute_file_path: local_path("/repo/app/src/code/editor/comment_editor.rs"),
+            line: EditorLineLocation::Current {
+                line_number: LineCount::from(21),
+                line_range: line_range.clone(),
+            },
+            content: LineDiffContent::default(),
+            selection: Some(ReviewCommentSelection {
+                line_range: line_range.clone(),
+                selected_text: String::new(),
+            }),
+        },
+        false,
+    );
+    let mut review = batch(vec![comment]);
+    review.diff_set.insert(
+        "app/src/code/editor/comment_editor.rs".to_string(),
+        vec![DiffSetHunk {
+            line_range,
+            diff_content: "@@ -22 +22 @@\n-use crate::code_review::comments::{CommentId, CommentOrigin};\n+use crate::code_review::comments::{CommentId, CommentOrigin, ReviewCommentSelection};".to_string(),
+            lines_added: 1,
+            lines_removed: 1,
+        }],
+    );
+
+    let prompt = build_review_prompt(&review);
+    assert!(
+        prompt.contains("target change in hunk (+1 -1)"),
+        "expected hunk location in prompt, got: {prompt}",
+    );
+    assert!(
+        prompt.contains("```diff\n@@ -22 +22 @@\n-use crate::code_review::comments"),
+        "expected fenced diff block, got: {prompt}",
+    );
+    assert!(
+        prompt.contains("ReviewCommentSelection"),
+        "expected diff content in prompt, got: {prompt}",
+    );
+    assert!(prompt.contains("Comment: WTF?"));
+    assert!(!prompt.contains("selected_text"));
 }
 
 #[test]

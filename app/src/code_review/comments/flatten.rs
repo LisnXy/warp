@@ -85,6 +85,7 @@ fn flatten_pending_imported_thread(
             absolute_file_path: repo_path.join(&relative_file_path.to_string_lossy()),
             line: line.clone(),
             content: diff_content.clone(),
+            selection: None,
         },
         PendingImportedReviewCommentTarget::File { relative_file_path } => {
             AttachedReviewCommentTarget::File {

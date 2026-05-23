@@ -174,6 +174,7 @@ fn create_line_comment(
                 lines_added: LineCount::from(1),
                 lines_removed: LineCount::from(0),
             },
+            selection: None,
         },
         last_update_time: Local::now(),
         base: None,

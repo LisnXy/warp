@@ -1,4 +1,5 @@
 use std::fmt::{Display, Formatter};
+use std::ops::Range;
 
 use chrono::{DateTime, Local};
 use warp_editor::render::model::LineCount;
@@ -41,6 +42,12 @@ pub struct LineDiffContent {
     pub content: String,
     pub lines_added: LineCount,
     pub lines_removed: LineCount,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewCommentSelection {
+    pub line_range: Range<LineCount>,
+    pub selected_text: String,
 }
 
 impl LineDiffContent {
@@ -113,6 +120,7 @@ impl From<AttachedReviewComment> for api::ReviewComment {
                 absolute_file_path,
                 content,
                 line,
+                ..
             } => {
                 // For now, comments are only attached to a single line.
                 let line_range = line.line_number().map(|lc| {
@@ -169,6 +177,7 @@ pub enum AttachedReviewCommentTarget {
         absolute_file_path: LocalOrRemotePath,
         line: EditorLineLocation,
         content: LineDiffContent,
+        selection: Option<ReviewCommentSelection>,
     },
     File {
         absolute_file_path: LocalOrRemotePath,
@@ -193,6 +202,16 @@ impl AttachedReviewCommentTarget {
             _ => None,
         }
     }
+
+    pub(crate) fn selection_line_range(&self) -> Option<&Range<LineCount>> {
+        match self {
+            AttachedReviewCommentTarget::Line {
+                selection: Some(selection),
+                ..
+            } => Some(&selection.line_range),
+            _ => None,
+        }
+    }
 }
 
 impl AttachedReviewComment {
@@ -211,6 +230,7 @@ impl AttachedReviewComment {
                 absolute_file_path,
                 line: comment.line,
                 content: comment.diff_content,
+                selection: comment.selection,
             },
             last_update_time: comment.last_update_time,
             outdated: false,

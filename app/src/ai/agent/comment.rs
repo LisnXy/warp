@@ -72,6 +72,7 @@ impl From<crate::code_review::comments::AttachedReviewCommentTarget> for ReviewD
                 absolute_file_path,
                 line,
                 content: _,
+                selection: _,
             } => {
                 let line_number = line
                     .line_number()

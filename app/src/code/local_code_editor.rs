@@ -1817,6 +1817,7 @@ impl LocalCodeEditorView {
     fn render_selection_action(
         &self,
         label: &'static str,
+        icon: Option<Icon>,
         shortcut: Option<&'static str>,
         action: LocalCodeEditorAction,
         mouse_state: MouseStateHandle,
@@ -1828,7 +1829,18 @@ impl LocalCodeEditorView {
         let mut row = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_main_axis_alignment(MainAxisAlignment::Center)
-            .with_main_axis_size(MainAxisSize::Min);
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_spacing(6.);
+
+        if let Some(icon) = icon {
+            row.add_child(
+                ConstrainedBox::new(icon.to_warpui_icon(theme.active_ui_text_color()).finish())
+                    .with_width(14.)
+                    .with_height(14.)
+                    .finish(),
+            );
+        }
+
         row.add_child(
             Text::new_inline(
                 label,
@@ -1901,7 +1913,8 @@ impl LocalCodeEditorView {
         if can_review {
             if let Some(review) = &tooltip.review {
                 row.add_child(self.render_selection_action(
-                    "Review",
+                    "Comment",
+                    Some(Icon::MessagePlusSquare),
                     None,
                     LocalCodeEditorAction::ReviewSelection,
                     review.mouse_state.clone(),
@@ -1919,6 +1932,7 @@ impl LocalCodeEditorView {
                 };
                 row.add_child(self.render_selection_action(
                     "Add as context",
+                    None,
                     Some(modifier_keys),
                     LocalCodeEditorAction::InsertSelectedTextToInput,
                     add_as_context.mouse_state.clone(),
@@ -1930,8 +1944,6 @@ impl LocalCodeEditorView {
         Some(
             Container::new(row.finish())
                 .with_background(theme.surface_1())
-                .with_padding_top(4.)
-                .with_padding_bottom(4.)
                 .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
                 .with_border(Border::all(1.5).with_border_fill(theme.surface_2()))
                 .with_drop_shadow(DropShadow::new_with_standard_offset_and_spread(

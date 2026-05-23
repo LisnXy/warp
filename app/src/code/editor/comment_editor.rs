@@ -19,7 +19,7 @@ use warpui::{
 
 use crate::code::editor::comments::{EditorCommentsModel, PendingCommentEvent};
 use crate::code::editor::line::EditorLineLocation;
-use crate::code_review::comments::{CommentId, CommentOrigin};
+use crate::code_review::comments::{CommentId, CommentOrigin, ReviewCommentSelection};
 use crate::editor::InteractionState;
 use crate::notebooks::editor::model::NotebooksEditorModel;
 use crate::notebooks::editor::rich_text_styles;
@@ -43,6 +43,7 @@ pub enum CommentEditorEvent {
         comment_text: String,
         #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
         line: Option<EditorLineLocation>,
+        selection: Option<ReviewCommentSelection>,
     },
     CloseEditor,
     DeleteComment {
@@ -65,6 +66,7 @@ pub struct CommentEditor {
     close_button: ViewHandle<ActionButton>,
     remove_button: ViewHandle<ActionButton>,
     line: Option<EditorLineLocation>,
+    selection: Option<ReviewCommentSelection>,
     show_remove_button: bool,
     save_button_disabled: bool,
     laid_out_size: RefCell<Option<Vector2F>>,
@@ -95,6 +97,7 @@ impl CommentEditor {
             close_button,
             remove_button,
             line: None,
+            selection: None,
             show_remove_button: false,
             save_button_disabled: true,
             laid_out_size: RefCell::new(None),
@@ -132,6 +135,7 @@ impl CommentEditor {
             close_button,
             remove_button,
             line: Some(line),
+            selection: None,
             show_remove_button,
             save_button_disabled: true,
             laid_out_size: RefCell::new(None),
@@ -214,14 +218,24 @@ impl CommentEditor {
         ctx: &mut ViewContext<Self>,
     ) {
         match event {
-            PendingCommentEvent::NewPendingComment(line) => self.attach_to_line(line, ctx),
+            PendingCommentEvent::NewPendingComment { line, selection } => {
+                self.attach_to_line(line, selection.clone(), ctx)
+            }
             PendingCommentEvent::ReopenPendingComment {
                 id,
                 line,
+                selection,
                 comment_text,
                 origin,
             } => {
-                self.reopen_saved_comment(id, Some(line.clone()), comment_text, origin, ctx);
+                self.reopen_saved_comment(
+                    id,
+                    Some(line.clone()),
+                    selection.clone(),
+                    comment_text,
+                    origin,
+                    ctx,
+                );
             }
         }
     }
@@ -246,13 +260,19 @@ impl CommentEditor {
         }
     }
 
-    fn attach_to_line(&mut self, line: &EditorLineLocation, ctx: &mut ViewContext<Self>) {
+    fn attach_to_line(
+        &mut self,
+        line: &EditorLineLocation,
+        selection: Option<ReviewCommentSelection>,
+        ctx: &mut ViewContext<Self>,
+    ) {
         self.editor.update(ctx, |editor, ctx| {
             // TODO: clear_buffer doesn't properly clear code blocks.
             // The `reset_with_markdown` call below is a band-aid fix.
             editor.reset_with_markdown("", ctx);
         });
         self.line = Some(line.clone());
+        self.selection = selection;
         self.update_save_button_state(ctx);
     }
 
@@ -260,6 +280,7 @@ impl CommentEditor {
         &mut self,
         id: &CommentId,
         line: Option<EditorLineLocation>,
+        selection: Option<ReviewCommentSelection>,
         comment_text: &str,
         origin: &CommentOrigin,
         ctx: &mut ViewContext<Self>,
@@ -272,6 +293,7 @@ impl CommentEditor {
 
         self.comment_id = Some(*id);
         self.line = line;
+        self.selection = selection;
         self.show_remove_button = true;
         self.is_imported_comment = origin.is_imported_from_github();
 
@@ -291,6 +313,7 @@ impl CommentEditor {
         });
         self.comment_id = None;
         self.line = None;
+        self.selection = None;
         self.show_remove_button = false;
         self.is_imported_comment = false;
 
@@ -319,6 +342,7 @@ impl CommentEditor {
             id: self.comment_id,
             comment_text: comment_text.clone(),
             line: self.line.clone(),
+            selection: self.selection.clone(),
         });
         self.reset(ctx);
         ctx.emit(CommentEditorEvent::CloseEditor);

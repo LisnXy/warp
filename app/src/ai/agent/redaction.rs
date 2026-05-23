@@ -88,9 +88,13 @@ pub(crate) fn redact_inputs(inputs: &mut [AIAgentInput]) {
                     match &mut comment.target {
                         crate::code_review::comments::AttachedReviewCommentTarget::Line {
                             content,
+                            selection,
                             ..
                         } => {
                             redact_secrets(&mut content.content);
+                            if let Some(selection) = selection {
+                                redact_secrets(&mut selection.selected_text);
+                            }
                         }
                         crate::code_review::comments::AttachedReviewCommentTarget::File {
                             ..

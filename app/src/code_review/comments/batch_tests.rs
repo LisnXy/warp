@@ -26,6 +26,7 @@ fn line_comment(file_path: &str, line_number: usize, content: &str) -> AttachedR
                 lines_added: LineCount::from(1),
                 lines_removed: LineCount::from(0),
             },
+            selection: None,
         },
         last_update_time: Local::now(),
         base: None,
