@@ -11,7 +11,7 @@ mod macos_app_icon {
     };
     pub use objc::{class, msg_send, sel, sel_impl};
     pub use warp_core::channel::{Channel, ChannelState};
-    pub use warpui::platform::mac::{make_nsstring, AutoreleasePoolGuard};
+    pub use warpui::platform::mac::{AutoreleasePoolGuard, make_nsstring};
 
     pub use crate::settings::app_icon::{AppIcon, AppIconSettings, AppIconSettingsChangedEvent};
 }
@@ -20,12 +20,12 @@ use anyhow::anyhow;
 use macos_app_icon::*;
 pub use warp_core::ui::appearance::{Appearance, AppearanceEvent};
 
+use crate::ASSETS;
 use crate::settings::{
-    active_theme_kind, FontSettings, FontSettingsChangedEvent, MonospaceFontSize, Settings,
-    ThemeSettings,
+    FontSettings, FontSettingsChangedEvent, MonospaceFontSize, Settings, ThemeSettings,
+    active_theme_kind,
 };
 use crate::themes::theme::{ThemeKind, WarpTheme};
-use crate::ASSETS;
 
 /// Manages the state of the app-wide Appearance settings, it is responsible
 /// for 1) listening to settings changes and update the underlying Appearance
@@ -77,6 +77,9 @@ impl AppearanceManager {
                             }
                         });
                     }
+                }
+                FontSettingsChangedEvent::MonospaceFallbackFontNames { .. } => {
+                    load_and_set_fallback_font_families(ctx);
                 }
                 FontSettingsChangedEvent::MonospaceFontSize { .. } => {
                     let new_font_size = *FontSettings::as_ref(ctx).monospace_font_size.value();
@@ -382,6 +385,42 @@ fn get_or_load_font_family(font_name: &str, ctx: &mut AppContext) -> Option<Fami
     })
 }
 
+#[cfg(target_family = "wasm")]
+fn get_or_load_fallback_font_family(_font_name: &str, _ctx: &mut AppContext) -> Option<FamilyId> {
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn get_or_load_fallback_font_family(font_name: &str, ctx: &mut AppContext) -> Option<FamilyId> {
+    warpui::fonts::Cache::handle(ctx).update(ctx, |font_cache, _| {
+        match font_cache.get_or_load_system_font(font_name) {
+            Ok(family) => Some(family),
+            Err(err) => {
+                log::warn!("Failed to load fallback font: {font_name} due to error {err:?}");
+                None
+            }
+        }
+    })
+}
+
+fn load_and_set_fallback_font_families(ctx: &mut AppContext) {
+    let fallback_font_names = FontSettings::as_ref(ctx)
+        .monospace_fallback_font_names
+        .value()
+        .clone();
+    let fallback_font_families = fallback_font_names
+        .iter()
+        .map(|font_name| font_name.trim())
+        .filter(|font_name| !font_name.is_empty())
+        .filter_map(|font_name| get_or_load_fallback_font_family(font_name, ctx))
+        .collect();
+
+    warpui::fonts::Cache::handle(ctx).update(ctx, |font_cache, _| {
+        font_cache.set_user_fallback_families(fallback_font_families);
+    });
+    ctx.invalidate_all_views();
+}
+
 fn build_appearance(ctx: &mut AppContext) -> Appearance {
     let default_monospace_font_family = load_default_monospace_font_family(ctx)
         .expect("unable to load default monospace font family");
@@ -392,6 +431,7 @@ fn build_appearance(ctx: &mut AppContext) -> Appearance {
     let am_font_name = FontSettings::as_ref(ctx).ai_font_name.value().clone();
 
     let monospace_font_family_from_settings = get_or_load_font_family(&monospace_font_name, ctx);
+    load_and_set_fallback_font_families(ctx);
 
     let ui_font_family =
         load_default_ui_font_family(ctx).expect("unable to load default ui font family");
