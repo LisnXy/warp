@@ -60,8 +60,8 @@ use crate::settings::{
     active_theme_kind, respect_system_theme, AIFontName, AppEditorSettings, CursorBlink,
     CursorBlinkEnabled, CursorDisplayType, EnforceMinimumContrast, FocusPaneOnHover, FontSettings,
     FontSettingsChangedEvent, GPUSettings, InputBoxType, InputModeSettings, InputModeState,
-    InputSettings, InputSettingsChangedEvent, MonospaceFontName, PaneSettings,
-    ShouldDimInactivePanes, ThemeSettings, UseSystemTheme, UseThinStrokes,
+    InputSettings, InputSettingsChangedEvent, MonospaceFallbackFontNames, MonospaceFontName,
+    PaneSettings, ShouldDimInactivePanes, ThemeSettings, UseSystemTheme, UseThinStrokes,
     DEFAULT_MONOSPACE_FONT_NAME,
 };
 use crate::terminal::block_list_viewport::InputMode;
@@ -417,6 +417,7 @@ pub enum AppearancePageAction {
     SetFontWeight(Weight),
     SetNotebookFontSize,
     SetLineHeight,
+    SetFallbackFontNames,
     SetOpacity(f32),
     SetBlur(f32),
     OpacitySliderDragged(f32),
@@ -475,6 +476,7 @@ pub struct AppearanceSettingsPageView {
     local_only_icon_tooltip_states: RefCell<HashMap<String, MouseStateHandle>>,
     font_size_editor: ViewHandle<EditorView>,
     line_height_editor: ViewHandle<EditorView>,
+    fallback_font_names_editor: ViewHandle<EditorView>,
     notebook_font_size_editor: ViewHandle<EditorView>,
     ai_font_family_dropdown: ViewHandle<FilterableDropdown<AppearancePageAction>>,
     new_window_columns_editor: ViewHandle<EditorView>,
@@ -537,6 +539,11 @@ impl TypedActionView for AppearanceSettingsPageView {
             ToggleMatchAIToTerminalFontFamily => self.toggle_match_ai_font_to_terminal_font(ctx),
             SetNotebookFontSize => self.set_notebook_font_size(ctx),
             SetLineHeight => self.set_line_height_ratio(ctx),
+            SetFallbackFontNames => {
+                self.set_fallback_font_names(ctx);
+                ctx.emit(SettingsPageEvent::FocusModal);
+                ctx.notify();
+            }
             SetOpacity(value) => self.set_opacity(*value, true, ctx),
             SetBlur(value) => self.set_blur(*value, true, ctx),
             SetFontFamily(name) => self.set_font_family(name, ctx),
@@ -681,6 +688,19 @@ impl View for AppearanceSettingsPageView {
 }
 
 impl AppearanceSettingsPageView {
+    fn fallback_font_names_label(font_names: &[String]) -> String {
+        font_names.join(", ")
+    }
+
+    fn parse_fallback_font_names(input: &str) -> Vec<String> {
+        input
+            .split(',')
+            .map(str::trim)
+            .filter(|font_name| !font_name.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
     fn editor<F>(
         mut event_handler: F,
         buffer_text: &str,
@@ -716,6 +736,7 @@ impl AppearanceSettingsPageView {
         let (
             ui_font_size,
             monospace_font_size,
+            fallback_font_names,
             line_height_ratio,
             monospace_font_weight,
             notebook_font_size,
@@ -726,6 +747,7 @@ impl AppearanceSettingsPageView {
             (
                 appearance.ui_font_size(),
                 appearance.monospace_font_size(),
+                font_settings.monospace_fallback_font_names.value().clone(),
                 appearance.line_height_ratio(),
                 appearance.monospace_font_weight(),
                 *font_settings.notebook_font_size,
@@ -743,6 +765,13 @@ impl AppearanceSettingsPageView {
         let notebook_font_size_editor = Self::editor(
             |me, event, ctx| me.handle_notebook_font_size_editor_event(event, ctx),
             &format!("{notebook_font_size}"),
+            ui_font_size,
+            ctx,
+        );
+
+        let fallback_font_names_editor = Self::editor(
+            |me, event, ctx| me.handle_fallback_font_names_editor_event(event, ctx),
+            &Self::fallback_font_names_label(&fallback_font_names),
             ui_font_size,
             ctx,
         );
@@ -803,6 +832,21 @@ impl AppearanceSettingsPageView {
                                 enforce_minimum_contrast,
                             );
                             dropdown.set_selected_by_name(name, ctx);
+                        });
+                    ctx.notify();
+                }
+                FontSettingsChangedEvent::MonospaceFallbackFontNames { .. } => {
+                    let fallback_font_names = font_settings
+                        .as_ref(ctx)
+                        .monospace_fallback_font_names
+                        .value()
+                        .clone();
+                    me.fallback_font_names_editor
+                        .update(ctx, move |editor, ctx| {
+                            editor.set_buffer_text(
+                                &Self::fallback_font_names_label(&fallback_font_names),
+                                ctx,
+                            );
                         });
                     ctx.notify();
                 }
@@ -1195,6 +1239,7 @@ impl AppearanceSettingsPageView {
             notebook_font_size_editor,
             font_size_editor,
             line_height_editor,
+            fallback_font_names_editor,
             new_window_columns_editor,
             valid_new_window_columns: true,
             new_window_rows_editor,
@@ -1637,6 +1682,41 @@ impl AppearanceSettingsPageView {
         }
     }
 
+    pub fn handle_fallback_font_names_editor_event(
+        &mut self,
+        event: &EditorEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        match event {
+            EditorEvent::Edited(EditOrigin::UserTyped | EditOrigin::UserInitiated) => ctx.notify(),
+            EditorEvent::Blurred => {
+                self.set_fallback_font_names(ctx);
+                ctx.notify();
+            }
+            EditorEvent::Enter => {
+                self.set_fallback_font_names(ctx);
+                ctx.emit(SettingsPageEvent::FocusModal);
+                ctx.notify();
+            }
+            EditorEvent::Escape => {
+                let fallback_font_names = FontSettings::as_ref(ctx)
+                    .monospace_fallback_font_names
+                    .value()
+                    .clone();
+                self.fallback_font_names_editor
+                    .update(ctx, move |editor, ctx| {
+                        editor.set_buffer_text(
+                            &Self::fallback_font_names_label(&fallback_font_names),
+                            ctx,
+                        );
+                    });
+                ctx.emit(SettingsPageEvent::FocusModal);
+                ctx.notify();
+            }
+            _ => {}
+        }
+    }
+
     /// Updates the prompt that is shown when PS1 is selected, in the 'Prompt' section.
     pub(super) fn set_ps1_info(
         &mut self,
@@ -1827,6 +1907,17 @@ impl AppearanceSettingsPageView {
                 });
             }
         }
+    }
+
+    fn set_fallback_font_names(&mut self, ctx: &mut ViewContext<Self>) {
+        let user_input = self.fallback_font_names_editor.as_ref(ctx).buffer_text(ctx);
+        let fallback_font_names = Self::parse_fallback_font_names(&user_input);
+
+        FontSettings::handle(ctx).update(ctx, |font_settings, ctx| {
+            report_if_error!(font_settings
+                .monospace_fallback_font_names
+                .set_value(fallback_font_names, ctx));
+        });
     }
 
     pub fn toggle_open_windows_at_custom_size(&mut self, ctx: &mut ViewContext<Self>) {
@@ -3790,6 +3881,87 @@ struct TerminalFontWidget {
 }
 
 impl TerminalFontWidget {
+    fn render_fallback_fonts_editor(
+        &self,
+        view: &AppearanceSettingsPageView,
+        appearance: &Appearance,
+        app: &AppContext,
+        terminal_font: &mut Flex,
+    ) {
+        terminal_font.add_child(render_body_item_label::<AppearancePageAction>(
+            "Fallback fonts".to_string(),
+            None,
+            None,
+            LocalOnlyIconState::for_setting(
+                MonospaceFallbackFontNames::storage_key(),
+                MonospaceFallbackFontNames::sync_to_cloud(),
+                &mut view.local_only_icon_tooltip_states.borrow_mut(),
+                app,
+            ),
+            ToggleState::Enabled,
+            appearance,
+        ));
+
+        terminal_font.add_child(
+            Container::new(
+                Dismiss::new(
+                    appearance
+                        .ui_builder()
+                        .text_input(view.fallback_font_names_editor.clone())
+                        .with_style(UiComponentStyles {
+                            width: Some(FONT_FAMILY_DROPDOWN_WIDTH),
+                            padding: Some(Coords {
+                                top: 10.,
+                                bottom: 10.,
+                                left: 12.,
+                                right: 12.,
+                            }),
+                            margin: Some(Coords {
+                                top: 6.,
+                                ..Default::default()
+                            }),
+                            background: Some(appearance.theme().surface_2().into()),
+                            ..Default::default()
+                        })
+                        .build()
+                        .finish(),
+                )
+                .on_dismiss(|ctx, _app| {
+                    ctx.dispatch_typed_action(AppearancePageAction::SetFallbackFontNames)
+                })
+                .finish(),
+            )
+            .with_margin_bottom(16.)
+            .finish(),
+        );
+
+        terminal_font.add_child(
+            appearance
+                .ui_builder()
+                .span(
+                    "Separate installed font family names with commas. Unknown fonts are ignored."
+                        .to_string(),
+                )
+                .with_style(UiComponentStyles {
+                    font_size: Some(appearance.ui_font_size() * 0.9),
+                    font_color: Some(
+                        appearance
+                            .theme()
+                            .sub_text_color(appearance.theme().surface_2())
+                            .into_solid(),
+                    ),
+                    margin: Some(Coords {
+                        top: -10.,
+                        bottom: 16.,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .build()
+                .finish(),
+        );
+    }
+
     fn render_line_height_editor(
         &self,
         view: &AppearanceSettingsPageView,
@@ -3884,7 +4056,7 @@ impl SettingsWidget for TerminalFontWidget {
     type View = AppearanceSettingsPageView;
 
     fn search_terms(&self) -> &str {
-        "text terminal font family font size line height monospace"
+        "text terminal font family fallback cjk chinese font size line height monospace"
     }
 
     fn render(
@@ -3954,6 +4126,8 @@ impl SettingsWidget for TerminalFontWidget {
             .with_margin_bottom(16.)
             .finish(),
         );
+
+        self.render_fallback_fonts_editor(view, appearance, app, &mut terminal_font);
 
         terminal_font_row.add_child(Shrinkable::new(1., terminal_font.finish()).finish());
 

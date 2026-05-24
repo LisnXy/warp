@@ -12,6 +12,7 @@ use dashmap::DashMap;
 use enum_iterator::Sequence;
 use markdown_parser::weight::CustomWeight;
 use ordered_float::OrderedFloat;
+use parking_lot::RwLock;
 use pathfinder_geometry::rect::{RectF, RectI};
 use pathfinder_geometry::vector::{vec2f, Vector2F, Vector2I};
 use serde::{Deserialize, Serialize};
@@ -218,6 +219,7 @@ pub struct Cache {
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     available_system_fonts: Option<Vec<(Option<FamilyId>, FontInfo)>>,
     font_fallback_cache: FontFallbackCache,
+    user_fallback_families: RwLock<Vec<FamilyId>>,
 }
 
 #[derive(Default)]
@@ -252,7 +254,13 @@ impl Cache {
             raster_bounds: Default::default(),
             available_system_fonts: Default::default(),
             font_fallback_cache: Default::default(),
+            user_fallback_families: Default::default(),
         }
+    }
+
+    pub fn set_user_fallback_families(&mut self, families: Vec<FamilyId>) {
+        *self.user_fallback_families.write() = families;
+        self.glyphs_by_char.clear();
     }
 
     /// Returns the [`TextLayoutSystem`], which can be used to layout text either on the main thread
@@ -445,6 +453,24 @@ impl Cache {
             .find_map(|font| self.glyph_for_char(font, ch, false))
     }
 
+    fn user_font_fallback(&self, ch: char, font: FontId) -> Option<(GlyphId, FontId)> {
+        let properties = self
+            .font_properties
+            .get(&font)
+            .map(|properties| *properties)
+            .unwrap_or_default();
+        let fallback_families = self.user_fallback_families.read().clone();
+
+        fallback_families.into_iter().find_map(|family| {
+            let fallback_font = self.select_font(family, properties);
+            if fallback_font == font {
+                return None;
+            }
+
+            self.glyph_for_char(fallback_font, ch, false)
+        })
+    }
+
     // Returns the `GlyphId` for a given a character and font. Optionally returns
     // the font ID of the font the character would be rendered with, which could be
     // a fallback font if the font does not contain the glyph
@@ -475,14 +501,15 @@ impl Cache {
         }
 
         if should_check_fallback_fonts {
-            self.font_fallback_cache.request_fallback_font_for_char(
-                char,
-                RequestedFallbackFontSource::GlyphForChar((font, char)),
-            );
+            let fallback_glyph_and_font = self.user_font_fallback(char, font).or_else(|| {
+                self.font_fallback_cache.request_fallback_font_for_char(
+                    char,
+                    RequestedFallbackFontSource::GlyphForChar((font, char)),
+                );
 
-            let fallback_glyph_and_font = self
-                .app_font_fallback(char, font)
-                .or(self.system_font_fallback(char, font));
+                self.app_font_fallback(char, font)
+                    .or_else(|| self.system_font_fallback(char, font))
+            });
 
             self.glyphs_by_char
                 .insert((font, char), fallback_glyph_and_font);
